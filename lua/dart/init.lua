@@ -4,6 +4,9 @@ local M = {}
 -- table of {filename = string, mark = string}
 M.state = {}
 
+-- cache table
+M.cache = {}
+
 Dart.setup = function(config)
   if M._setup then
     return
@@ -14,7 +17,7 @@ Dart.setup = function(config)
   M.apply_config(config)
   M.create_autocommands()
   M.create_default_hl()
-  M.draw_tabline()
+  M.emit_change()
 
   M._setup = true
 end
@@ -52,9 +55,17 @@ M.config = {
     visible_fg = nil, -- Foreground color for visible tabs
     modified_fg = nil, -- Foreground color for modified tabs
 
+    -- Override the default marked label foreground highlight
+    -- This applies specifically to marked buffer labels
+    label_marked_fg = 'cyan',
+
     -- Display icons in the tabline
     -- Supported icon providers are mini.icons and nvim-web-devicons
     icons = true,
+
+    -- Truncate tabline items to this length.
+    -- This does not include the label or icon.
+    max_item_len = 50,
 
     -- Function to determine the order mark/buflist items will be shown on the tabline
     -- Should return a table with keys being the mark and values being integers,
@@ -87,9 +98,14 @@ M.config = {
     -- argument to pass to vim.fn.fnamemodify `mods`, before displaying the file path in the picker
     -- e.g. ":t" for the filename, ":p:." for relative path to cwd
     path_format = ':t',
-    -- border style for the picker window
-    -- See `:h winborder` for options
-    border = 'rounded',
+    -- window options for the picker
+    -- see :h nvim_open_win
+    window = {},
+    -- picker-specific mappings
+    mappings = {
+      select = '<CR>',
+      close = '<Esc>',
+    },
   },
 
   -- State persistence. Use Dart.read_session and Dart.write_session manually
@@ -111,6 +127,15 @@ M.config = {
 }
 
 M.setup_config = function(config)
+  if config.picker and config.picker.border then
+    M.config.picker.window.border = config.picker.border
+    vim.deprecate('config.picker.border', 'config.picker.window.border', '?', 'dart.nvim')
+  end
+  if config.picker and config.picker.select_mapping then
+    M.config.picker.mappings.select = config.picker.select_mapping
+    vim.deprecate('config.picker.select_mapping', 'config.picker.mappings.select', '?', 'dart.nvim')
+  end
+
   M.config = vim.tbl_deep_extend('force', M.config, config or {})
   Dart.config = M.config
   return M.config
@@ -197,6 +222,7 @@ M.create_autocommands = function()
     group = group,
     callback = function(args)
       M.del_by_filename(vim.api.nvim_buf_get_name(args.buf))
+      M.emit_change()
     end,
   })
 
@@ -208,10 +234,18 @@ M.create_autocommands = function()
 
   -- track last n opened buffers, unless the buffer list has been explicitly made empty by the user
   if #M.config.buflist > 0 then
-    vim.api.nvim_create_autocmd({ 'BufWinEnter', 'BufAdd' }, {
+    vim.api.nvim_create_autocmd({ 'BufWinEnter', 'BufAdd', 'BufReadPost' }, {
       group = group,
       callback = function(args)
         M.shift_buflist(vim.api.nvim_buf_get_name(args.buf))
+      end,
+    })
+    vim.api.nvim_create_autocmd('VimEnter', {
+      group = group,
+      callback = function()
+        vim.tbl_map(function(bufnr)
+          M.shift_buflist(vim.api.nvim_buf_get_name(bufnr))
+        end, vim.api.nvim_list_bufs())
       end,
     })
   end
@@ -248,12 +282,12 @@ M.create_default_hl = function()
     return fallback
   end
 
-  local override_label = function(hl, tab_hl)
+  local override_label = function(hl, tab_hl, fg)
     -- Get the background from the corresponding tab highlight that we just set
     local tab_colors = vim.api.nvim_get_hl(0, { name = tab_hl })
     vim.api.nvim_set_hl(0, hl, {
       bg = tab_colors.bg,
-      fg = M.config.tabline.label_fg,
+      fg = fg,
       bold = true,
       default = true,
     })
@@ -289,9 +323,12 @@ M.create_default_hl = function()
   local visible_modified = mk_fallback_hl('MiniTablineModifiedVisible', 'StatusLine')
   local fill = mk_fallback_hl('MiniTablineFill', 'Normal')
 
+  local label_fg = M.config.tabline.label_fg
+  local label_marked_fg = M.config.tabline.label_marked_fg
+
   -- Current selection
   override_bg('DartCurrent', current, M.config.tabline.current_bg, M.config.tabline.current_fg)
-  override_label('DartCurrentLabel', 'DartCurrent')
+  override_label('DartCurrentLabel', 'DartCurrent', label_fg)
 
   -- Current selection if modified
   override_bg(
@@ -300,11 +337,11 @@ M.create_default_hl = function()
     M.config.tabline.modified_bg or M.config.tabline.current_bg,
     M.config.tabline.modified_fg or M.config.tabline.current_fg
   )
-  override_label('DartCurrentLabelModified', 'DartCurrentModified')
+  override_label('DartCurrentLabelModified', 'DartCurrentModified', label_fg)
 
   -- Visible but not selected
   override_bg('DartVisible', visible, M.config.tabline.visible_bg, M.config.tabline.visible_fg)
-  override_label('DartVisibleLabel', 'DartVisible')
+  override_label('DartVisibleLabel', 'DartVisible', label_fg)
 
   -- Visible and modified but not selected
   override_bg(
@@ -313,7 +350,7 @@ M.create_default_hl = function()
     M.config.tabline.modified_bg or M.config.tabline.visible_bg,
     M.config.tabline.modified_fg or M.config.tabline.visible_fg
   )
-  override_label('DartVisibleLabelModified', 'DartVisibleModified')
+  override_label('DartVisibleLabelModified', 'DartVisibleModified', label_fg)
 
   -- Fill
   set_default_hl('DartFill', { link = fill })
@@ -325,6 +362,19 @@ M.create_default_hl = function()
     fg = normal_hl.fg, -- Use normal text color, not tabline label color
     bold = true,
   })
+
+  -- Marked buffers
+  set_default_hl('DartMarked', { link = 'DartVisible' })
+  override_label('DartMarkedLabel', 'DartVisible', label_marked_fg)
+
+  set_default_hl('DartMarkedModified', { link = 'DartVisibleModified' })
+  override_label('DartMarkedLabelModified', 'DartVisibleModified', label_marked_fg)
+
+  set_default_hl('DartMarkedCurrent', { link = 'DartCurrent' })
+  override_label('DartMarkedCurrentLabel', 'DartCurrent', label_marked_fg)
+
+  set_default_hl('DartMarkedCurrentModified', { link = 'DartCurrentModified' })
+  override_label('DartMarkedCurrentLabelModified', 'DartCurrentModified', label_marked_fg)
 end
 
 M.write_json = function(path, tbl)
@@ -352,6 +402,13 @@ M.read_session = function(session)
   local path = vim.fs.joinpath(M.config.persist.path, filename)
   local content = M.read_json(path)
   if content ~= nil and #content > 0 then
+    -- don't try to display files that aren't open
+    -- generally, the session manager should handle opening files, not dart
+    for i, n in ipairs(content) do
+      if not M.should_show(n.filename) then
+        table.remove(content, i)
+      end
+    end
     M.state = content
     M.emit_change()
   end
@@ -420,10 +477,21 @@ end
 
 M.should_show = function(filename)
   local bufnr = M.get_bufnr(filename)
-  return vim.api.nvim_buf_is_valid(bufnr) -- buffer exists and is loaded
+  return vim.fn.isdirectory(filename) == 0 -- dirs don't mix well with a bufferline
+    and vim.api.nvim_buf_is_valid(bufnr) -- buffer exists and is loaded
     and vim.bo[bufnr].buflisted -- don't show hidden buffers
     and vim.bo[bufnr].buftype == '' -- don't show pickers, prompts, etc.
     and vim.api.nvim_buf_get_name(bufnr) ~= '' -- don't show unnamed files
+end
+
+M.is_modified = function()
+  for _, m in ipairs(M.state) do
+    local bufnr = M.get_bufnr(m.filename)
+    if vim.bo[bufnr].modified then
+      return true
+    end
+  end
+  return false
 end
 
 M.next_unused_mark = function()
@@ -497,6 +565,7 @@ M.cycle_tabline = function(direction)
       end
       if M.state[next] then
         vim.api.nvim_set_current_buf(M.get_bufnr(M.state[next].filename))
+        M.emit_change()
         return
       end
     end
@@ -504,6 +573,14 @@ M.cycle_tabline = function(direction)
 end
 
 M.emit_change = function()
+  M.cache = {
+    tabline = nil,
+    tabpage = 0,
+    tabpagenr = 0,
+    width = 0,
+    current_buf = 0,
+    modified = false,
+  }
   vim.api.nvim_exec_autocmds('User', { pattern = 'DartChanged' })
 end
 
@@ -517,14 +594,29 @@ end
 
 M.gen_tabline_item = function(item, cur, bufnr)
   local is_current = bufnr == cur
+  local is_marked = vim.tbl_contains(M.config.marklist, item.mark)
 
   local filename = vim.fn.fnamemodify(item.filename, ':t')
   local modified = vim.bo[bufnr].modified and 'Modified' or ''
 
   local click = string.format('%%%s@SwitchBuffer@', bufnr)
-  local hl_label = is_current and 'DartCurrentLabel' or 'DartVisibleLabel'
+
+  -- highlight groups based on marked status and current status
+  local hl_label, hl
+  if is_marked then
+    if is_current then
+      hl_label = 'DartMarkedCurrentLabel'
+      hl = 'DartMarkedCurrent'
+    else
+      hl_label = 'DartMarkedLabel'
+      hl = 'DartMarked'
+    end
+  else
+    hl_label = is_current and 'DartCurrentLabel' or 'DartVisibleLabel'
+    hl = is_current and 'DartCurrent' or 'DartVisible'
+  end
+
   local label = item.mark ~= '' and item.mark .. ' ' or ''
-  local hl = is_current and 'DartCurrent' or 'DartVisible'
   local content = filename ~= '' and filename or '*'
 
   local icon = M.get_icon(filename)
@@ -579,8 +671,11 @@ M.expand_paths = function(items)
 
   for _, item in ipairs(items) do
     if dupes[item.content] then
-      item.content = M.add_parent_path(item)
-      recurse = true
+      local expanded = M.add_parent_path(item)
+      if expanded ~= item.content then
+        recurse = true
+        item.content = expanded
+      end
     end
   end
   if recurse then
@@ -602,57 +697,125 @@ M.add_parent_path = function(item)
   return full:match(regex) or item.content
 end
 
-M.truncate_tabline = function(items, center, columns)
+M.truncate_items = function(items, max_len)
+  local function truncate(i)
+    local target = vim.api.nvim_strwidth(i) - max_len
+    if target <= 1 then
+      return i
+    end
+    return '…' .. string.sub(i, target)
+  end
+  for _, item in ipairs(items) do
+    item.content = truncate(item.content)
+  end
+
+  return items
+end
+
+M.truncate_tabline = function(_items, center, available_width)
+  local function str_width(item)
+    if item == nil then
+      return 0
+    end
+    local str = M.config.tabline.format_item(item)
+    str = str:gsub('%%#.-#', '') -- remove highlights and clickboxes
+    str = str:gsub('%%%d+@[^@]+@', '')
+    str = str:gsub('%%X', '')
+    return vim.api.nvim_strwidth(str)
+  end
+
+  local function truncate_to_len(item, target)
+    local len_formatted = str_width(item)
+    local len = vim.api.nvim_strwidth(item.content)
+    local fmt_width = len_formatted - len
+    if target >= len_formatted then
+      return item.content
+    end
+
+    local truncate_to = target - fmt_width - 1 -- 1 for ellipsis
+    if truncate_to < 1 then
+      return nil
+    end
+    return '…' .. string.sub(item.content, -truncate_to, -1)
+  end
+
+  local items = vim.deepcopy(_items)
   local result = { items[center] }
   local left = center - 1
   local right = center + 1
   local trunc_left = false
   local trunc_right = false
+  local current_width = str_width(items[center])
 
-  local function width(tabline)
-    return vim.api.nvim_strwidth(table.concat(
-      vim.tbl_map(function(m)
-        return string.format(' %s %s ', m.label, m.content)
-      end, tabline),
-      ''
-    )) + 3 -- save room for trunc
-  end
+  local function try_add(direction)
+    local index = direction == -1 and left or right
+    local item = items[index]
+    if not item or index < 1 or index > #items then
+      return false
+    end
 
-  while left >= 1 or right <= #items do
-    local added = false
-
-    if left >= 1 then
-      table.insert(result, 1, items[left])
-      if width(result) >= columns then
-        table.remove(result, 1)
+    local item_width = str_width(item)
+    if current_width + item_width > available_width then
+      -- account for " > " indicator when we truncate item, but only once
+      local is_trunc = direction == -1 and trunc_left or trunc_right
+      if not is_trunc then
+        current_width = current_width + 3
+      end
+      if direction == -1 then
         trunc_left = true
       else
-        left = left - 1
-        added = true
-      end
-    end
-    if right <= #items then
-      table.insert(result, items[right])
-      if width(result) >= columns then
-        table.remove(result)
         trunc_right = true
-      else
-        right = right + 1
-        added = true
       end
+
+      -- lookahead to the next tabline item
+      -- if we would truncate it and add the truncation indicator,
+      -- we need to make room for it now
+      local content = truncate_to_len(item, available_width - current_width)
+      local next = direction == -1 and right or left
+      local next_item = items[next]
+      if
+        next_item
+        and truncate_to_len(next_item, available_width - current_width - str_width(item)) ~= next_item.content
+      then
+        content = truncate_to_len(item, available_width - current_width - 3)
+      end
+
+      if not content then
+        return false
+      end
+      item.content = content
     end
-    if not added then
+
+    if direction == -1 then
+      table.insert(result, 1, item)
+      left = left - 1
+    else
+      table.insert(result, item)
+      right = right + 1
+    end
+    current_width = current_width + str_width(item)
+    return true
+  end
+
+  while (left >= 1 or right <= #items) and current_width <= available_width do
+    local added_left = try_add(-1)
+    local added_right = try_add(1)
+    if not (added_left or added_right) then
       break
     end
   end
 
+  local tabline = table.concat(
+    vim.tbl_map(function(n)
+      return M.config.tabline.format_item(n)
+    end, result),
+    ''
+  )
+
+  local fill = string.rep(' ', available_width - current_width)
   return (trunc_left and '%#DartVisibleLabel# < ' or '')
-    .. table.concat(
-      vim.tbl_map(function(n)
-        return M.config.tabline.format_item(n)
-      end, result),
-      ''
-    )
+    .. tabline
+    .. (trunc_right and '%#DartVisible#' .. fill or '')
     .. (trunc_right and '%#DartVisibleLabel# > ' or '')
 end
 
@@ -747,7 +910,7 @@ M.unmark = function(opts)
 end
 
 Dart.state = function()
-  return M.state
+  return vim.deepcopy(M.state)
 end
 
 Dart.mark = M.mark
@@ -765,27 +928,45 @@ Dart.jump = function(mark)
   if m and m.filename then
     vim.api.nvim_set_current_buf(M.get_bufnr(m.filename))
   end
+  M.emit_change()
 end
 
 Dart.pick = function()
   local buf = vim.api.nvim_create_buf(false, true)
   local ns = vim.api.nvim_create_namespace('dart_pick')
-  local prompt = { 'Jump to buffer:' }
-  local row_len = #prompt[1]
+  local prompt = {}
+  local row_len = 0
+
+  local nmap = function(lhs, rhs)
+    vim.keymap.set('n', lhs, rhs, { buffer = buf, nowait = true, silent = true })
+  end
 
   -- close window on esc and pick mapping
-  for _, map in ipairs { '<Esc>', M.config.mappings.pick } do
-    vim.keymap.set('n', map, function()
-      vim.api.nvim_win_close(0, true)
-    end, { buffer = buf, nowait = true, silent = true })
+  for _, map in ipairs { M.config.picker.mappings.close, M.config.mappings.pick } do
+    if map then
+      nmap(map, function()
+        vim.api.nvim_win_close(0, true)
+      end)
+    end
+  end
+
+  if M.config.picker.mappings.select then
+    nmap(M.config.picker.mappings.select, function()
+      local line = vim.api.nvim_get_current_line()
+      local mark = line:match('^%s*(.-)%s*→')
+      if mark ~= nil then
+        vim.api.nvim_win_close(0, true)
+        Dart.jump(mark)
+      end
+    end)
   end
 
   for _, mark in ipairs(M.state) do
     -- map each mark to jump
-    vim.keymap.set('n', mark.mark, function()
+    nmap(mark.mark, function()
       vim.api.nvim_win_close(0, true)
       Dart.jump(mark.mark)
-    end, { buffer = buf, nowait = true, silent = true })
+    end)
 
     local path = vim.fn.fnamemodify(mark.filename, M.config.picker.path_format)
     local entry = string.format('  %s → %s', mark.mark, path)
@@ -802,12 +983,9 @@ Dart.pick = function()
       hl_group = 'DartPickLabel',
     })
   end
-  vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, {
-    end_line = 1,
-    hl_group = 'DartPickLabel',
-  })
 
-  vim.api.nvim_open_win(buf, true, {
+  local defaults = {
+    title = 'Jump to buffer: ',
     relative = 'editor',
     width = row_len + 2,
     height = #M.state + 2,
@@ -815,9 +993,13 @@ Dart.pick = function()
     col = math.floor((vim.o.columns - (row_len + 2)) / 2),
     anchor = 'NW',
     style = 'minimal',
-    border = M.config.picker.border,
+    border = 'rounded',
     focusable = true,
-  })
+  }
+
+  local win = vim.api.nvim_open_win(buf, true, vim.tbl_deep_extend('force', defaults, M.config.picker.window))
+  vim.wo[win].cursorline = vim.go.cursorline
+  return win
 end
 
 Dart.next = function()
@@ -829,9 +1011,21 @@ Dart.prev = function()
 end
 
 Dart.gen_tabline = function()
+  local cur = vim.api.nvim_get_current_buf()
+
+  if
+    M.cache.tabline
+    and M.cache.tabpage == vim.fn.tabpagenr()
+    and M.cache.tabpagenr == vim.fn.tabpagenr('$')
+    and M.cache.width == vim.o.columns
+    and M.cache.current_buf == cur
+    and M.cache.modified == M.is_modified()
+  then
+    return M.cache.tabline
+  end
+
   local items = {}
   local center = 1
-  local cur = vim.api.nvim_get_current_buf()
 
   for i, m in ipairs(M.state) do
     if M.should_show(m.filename) then
@@ -846,9 +1040,20 @@ Dart.gen_tabline = function()
   end
 
   items = M.expand_paths(items)
+  items = M.truncate_items(items, M.config.tabline.max_item_len)
 
-  local truncated = M.truncate_tabline(items, center, vim.o.columns)
-  return truncated .. '%X%#DartFill#' .. M.gen_tabpage()
+  local tabpage = M.gen_tabpage()
+  local available_width = vim.o.columns - vim.api.nvim_strwidth(tabpage)
+  local truncated = M.truncate_tabline(items, center, available_width)
+  local tabline = truncated .. '%X%#DartFill#' .. tabpage
+
+  M.cache.tabline = tabline
+  M.cache.tabpage = vim.fn.tabpagenr()
+  M.cache.tabpagenr = vim.fn.tabpagenr('$')
+  M.cache.width = vim.o.columns
+  M.cache.current_buf = cur
+  M.cache.modified = M.is_modified()
+  return tabline
 end
 
 return Dart
